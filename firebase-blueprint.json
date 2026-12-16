@@ -1,0 +1,172 @@
+{
+  "entities": {
+    "AthleteProfile": {
+      "title": "AthleteProfile",
+      "description": "Athlete profile, sport preference, weekly distance goal, and aggregate lifetime stats.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the athlete." },
+        "displayName": { "type": "string", "description": "Public athlete display name." },
+        "photoUrl": { "type": "string", "description": "Optional avatar URL." },
+        "bio": { "type": "string", "description": "Optional athlete bio." },
+        "city": { "type": "string", "description": "Optional home city or region." },
+        "primarySport": { "type": "string", "enum": ["RUN", "RIDE", "HIKE", "WALK"], "description": "Default sport discipline." },
+        "weeklyGoalKm": { "type": "number", "description": "Weekly distance target in kilometers." },
+        "totalDistanceMeters": { "type": "number", "description": "Cumulative distance in meters." },
+        "totalActivities": { "type": "integer", "description": "Cumulative logged activity count." },
+        "totalElevationGainMeters": { "type": "number", "description": "Cumulative elevation gain in meters." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on profile creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on profile update." }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "primarySport",
+        "weeklyGoalKm",
+        "totalDistanceMeters",
+        "totalActivities",
+        "totalElevationGainMeters",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkoutActivity": {
+      "title": "WorkoutActivity",
+      "description": "Recorded or logged athletic workout with GPS route track, splits, elevation, and social counters.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the athlete." },
+        "athleteName": { "type": "string", "description": "Display name of the athlete." },
+        "athletePhotoUrl": { "type": "string", "description": "Optional athlete avatar URL." },
+        "title": { "type": "string", "description": "Workout title." },
+        "notes": { "type": "string", "description": "Optional workout reflection or notes." },
+        "sportType": { "type": "string", "enum": ["RUN", "RIDE", "HIKE", "WALK"], "description": "Workout sport category." },
+        "visibility": { "type": "string", "enum": ["PUBLIC", "PRIVATE"], "description": "Feed visibility." },
+        "distanceMeters": { "type": "number", "description": "Total distance in meters." },
+        "durationSeconds": { "type": "integer", "description": "Total elapsed time in seconds." },
+        "movingSeconds": { "type": "integer", "description": "Active moving time in seconds." },
+        "elevationGainMeters": { "type": "number", "description": "Cumulative elevation gain in meters." },
+        "calories": { "type": "integer", "description": "Estimated energy burned in kcal." },
+        "avgPaceSecPerKm": { "type": "number", "description": "Average pace in seconds per kilometer." },
+        "maxSpeedKmh": { "type": "number", "description": "Peak speed in km/h." },
+        "kudosCount": { "type": "integer", "description": "Total kudos count." },
+        "commentCount": { "type": "integer", "description": "Total comment count." },
+        "routePoints": { "type": "array", "description": "Bounded GPS track waypoints (max 500)." },
+        "splits": { "type": "array", "description": "Bounded per-kilometer split metrics (max 100)." },
+        "startLat": { "type": "number", "description": "Starting latitude." },
+        "startLng": { "type": "number", "description": "Starting longitude." },
+        "effortScore": { "type": "integer", "description": "Computed relative effort score (0-1000)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": [
+        "userId",
+        "athleteName",
+        "title",
+        "sportType",
+        "visibility",
+        "distanceMeters",
+        "durationSeconds",
+        "movingSeconds",
+        "elevationGainMeters",
+        "calories",
+        "avgPaceSecPerKm",
+        "maxSpeedKmh",
+        "kudosCount",
+        "commentCount",
+        "routePoints",
+        "splits",
+        "startLat",
+        "startLng",
+        "effortScore",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ActivityComment": {
+      "title": "ActivityComment",
+      "description": "Comment posted on an athletic activity.",
+      "type": "object",
+      "properties": {
+        "activityId": { "type": "string", "description": "Parent activity ID." },
+        "activityOwnerId": { "type": "string", "description": "Owner UID of parent activity." },
+        "activityVisibility": { "type": "string", "enum": ["PUBLIC", "PRIVATE"], "description": "Parent activity visibility." },
+        "authorId": { "type": "string", "description": "Comment author UID." },
+        "authorName": { "type": "string", "description": "Comment author display name." },
+        "authorPhotoUrl": { "type": "string", "description": "Optional author avatar URL." },
+        "text": { "type": "string", "description": "Comment body text." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." }
+      },
+      "required": [
+        "activityId",
+        "activityOwnerId",
+        "activityVisibility",
+        "authorId",
+        "authorName",
+        "text",
+        "createdAt"
+      ]
+    },
+    "KudoRecord": {
+      "title": "KudoRecord",
+      "description": "Tracks activities the signed-in user has given kudos to.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "User UID who gave kudos." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp when kudos was given." }
+      },
+      "required": ["userId", "createdAt"]
+    },
+    "SavedRoute": {
+      "title": "SavedRoute",
+      "description": "Saved outdoor route or timed segment plotted on Google Maps.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Creator UID." },
+        "creatorName": { "type": "string", "description": "Creator display name." },
+        "name": { "type": "string", "description": "Route or segment title." },
+        "sportType": { "type": "string", "enum": ["RUN", "RIDE", "HIKE", "WALK"], "description": "Route sport category." },
+        "visibility": { "type": "string", "enum": ["PUBLIC", "PRIVATE"], "description": "Route visibility." },
+        "distanceMeters": { "type": "number", "description": "Total route distance in meters." },
+        "elevationGainMeters": { "type": "number", "description": "Estimated elevation gain in meters." },
+        "waypoints": { "type": "array", "description": "Bounded route coordinates (2-200)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": [
+        "userId",
+        "creatorName",
+        "name",
+        "sportType",
+        "visibility",
+        "distanceMeters",
+        "elevationGainMeters",
+        "waypoints",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/AthleteProfile" },
+      "description": "Private athlete profile and cumulative statistics."
+    },
+    "/users/{userId}/kudos/{activityId}": {
+      "schema": { "$ref": "#/entities/KudoRecord" },
+      "description": "Per-user kudos tracking subcollection."
+    },
+    "/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/WorkoutActivity" },
+      "description": "Logged workouts and GPS tracks."
+    },
+    "/activities/{activityId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/ActivityComment" },
+      "description": "Comments on workout activities."
+    },
+    "/routes/{routeId}": {
+      "schema": { "$ref": "#/entities/SavedRoute" },
+      "description": "Saved outdoor routes and segments."
+    }
+  }
+}

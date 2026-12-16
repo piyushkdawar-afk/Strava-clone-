@@ -1,0 +1,280 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidSport(sport) {
+      return sport in ['RUN', 'RIDE', 'HIKE', 'WALK'];
+    }
+
+    function isValidVisibility(vis) {
+      return vis in ['PUBLIC', 'PRIVATE'];
+    }
+
+    function isValidAthleteProfile(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             (!('bio' in data) || (data.bio is string && data.bio.size() <= 200)) &&
+             (!('city' in data) || (data.city is string && data.city.size() <= 60)) &&
+             isValidSport(data.primarySport) &&
+             data.weeklyGoalKm is number && data.weeklyGoalKm >= 1 && data.weeklyGoalKm <= 1000 &&
+             data.totalDistanceMeters is number && data.totalDistanceMeters >= 0 &&
+             data.totalActivities is int && data.totalActivities >= 0 &&
+             data.totalElevationGainMeters is number && data.totalElevationGainMeters >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidActivity(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.athleteName is string && data.athleteName.size() >= 1 && data.athleteName.size() <= 60 &&
+             (!('athletePhotoUrl' in data) || (data.athletePhotoUrl is string && data.athletePhotoUrl.size() <= 500)) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+             isValidSport(data.sportType) &&
+             isValidVisibility(data.visibility) &&
+             data.distanceMeters is number && data.distanceMeters >= 0 && data.distanceMeters <= 500000 &&
+             data.durationSeconds is int && data.durationSeconds >= 1 && data.durationSeconds <= 172800 &&
+             data.movingSeconds is int && data.movingSeconds >= 0 && data.movingSeconds <= 172800 &&
+             data.elevationGainMeters is number && data.elevationGainMeters >= 0 && data.elevationGainMeters <= 20000 &&
+             data.calories is int && data.calories >= 0 && data.calories <= 20000 &&
+             data.avgPaceSecPerKm is number && data.avgPaceSecPerKm >= 0 && data.avgPaceSecPerKm <= 3600 &&
+             data.maxSpeedKmh is number && data.maxSpeedKmh >= 0 && data.maxSpeedKmh <= 150 &&
+             data.kudosCount is int && data.kudosCount >= 0 &&
+             data.commentCount is int && data.commentCount >= 0 &&
+             data.routePoints is list && data.routePoints.size() <= 500 &&
+             (data.routePoints.size() == 0 || data.routePoints[0] is map) &&
+             data.splits is list && data.splits.size() <= 100 &&
+             (data.splits.size() == 0 || data.splits[0] is map) &&
+             data.startLat is number && data.startLat >= -90 && data.startLat <= 90 &&
+             data.startLng is number && data.startLng >= -180 && data.startLng <= 180 &&
+             data.effortScore is int && data.effortScore >= 0 && data.effortScore <= 1000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidComment(data, activityId) {
+      return data.activityId is string && data.activityId == activityId &&
+             data.activityOwnerId is string && data.activityOwnerId.size() >= 1 && data.activityOwnerId.size() <= 128 &&
+             isValidVisibility(data.activityVisibility) &&
+             data.authorId is string && data.authorId == request.auth.uid &&
+             data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
+             (!('authorPhotoUrl' in data) || (data.authorPhotoUrl is string && data.authorPhotoUrl.size() <= 500)) &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 300 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidSavedRoute(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.creatorName is string && data.creatorName.size() >= 1 && data.creatorName.size() <= 60 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             isValidSport(data.sportType) &&
+             isValidVisibility(data.visibility) &&
+             data.distanceMeters is number && data.distanceMeters >= 0 && data.distanceMeters <= 500000 &&
+             data.elevationGainMeters is number && data.elevationGainMeters >= 0 && data.elevationGainMeters <= 20000 &&
+             data.waypoints is list && data.waypoints.size() >= 2 && data.waypoints.size() <= 200 &&
+             data.waypoints[0] is map &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get, list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'primarySport', 'weeklyGoalKm',
+                         'totalDistanceMeters', 'totalActivities', 'totalElevationGainMeters',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'photoUrl', 'bio', 'city', 'primarySport',
+                         'weeklyGoalKm', 'totalDistanceMeters', 'totalActivities',
+                         'totalElevationGainMeters', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidAthleteProfile(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidAthleteProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'photoUrl', 'bio', 'city', 'primarySport',
+                         'weeklyGoalKm', 'totalDistanceMeters', 'totalActivities',
+                         'totalElevationGainMeters', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /kudos/{activityId} {
+        allow get, list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(activityId) &&
+                         incoming().keys().hasAll(['userId', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'createdAt']) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().createdAt is timestamp &&
+                         incoming().createdAt <= request.time &&
+                         exists(/databases/$(database)/documents/activities/$(activityId));
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(activityId);
+      }
+    }
+
+    match /activities/{activityId} {
+      allow get: if isSignedIn() && isValidId(activityId) &&
+                    (existing().userId == request.auth.uid || existing().visibility == 'PUBLIC');
+
+      allow list: if isSignedIn() &&
+                     (existing().userId == request.auth.uid || existing().visibility == 'PUBLIC');
+
+      allow create: if isSignedIn() &&
+                       isValidId(activityId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().kudosCount == 0 &&
+                       incoming().commentCount == 0 &&
+                       incoming().keys().hasAll([
+                         'userId', 'athleteName', 'title', 'sportType', 'visibility',
+                         'distanceMeters', 'durationSeconds', 'movingSeconds',
+                         'elevationGainMeters', 'calories', 'avgPaceSecPerKm',
+                         'maxSpeedKmh', 'kudosCount', 'commentCount', 'routePoints',
+                         'splits', 'startLat', 'startLng', 'effortScore',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'athleteName', 'athletePhotoUrl', 'title', 'notes',
+                         'sportType', 'visibility', 'distanceMeters', 'durationSeconds',
+                         'movingSeconds', 'elevationGainMeters', 'calories',
+                         'avgPaceSecPerKm', 'maxSpeedKmh', 'kudosCount', 'commentCount',
+                         'routePoints', 'splits', 'startLat', 'startLng', 'effortScore',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidActivity(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(activityId) &&
+                       isValidActivity(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt && (
+                         // Owner editing activity metadata
+                         (existing().userId == request.auth.uid &&
+                          incoming().diff(existing()).affectedKeys().hasOnly([
+                            'title', 'notes', 'visibility', 'sportType', 'updatedAt'
+                          ])) ||
+                         // Kudos counter increment/decrement on visible activity
+                         ((existing().visibility == 'PUBLIC' || existing().userId == request.auth.uid) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['kudosCount', 'updatedAt']) &&
+                          (incoming().kudosCount == existing().kudosCount + 1 ||
+                           incoming().kudosCount == existing().kudosCount - 1)) ||
+                         // Comment counter increment on visible activity
+                         ((existing().visibility == 'PUBLIC' || existing().userId == request.auth.uid) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['commentCount', 'updatedAt']) &&
+                          incoming().commentCount == existing().commentCount + 1)
+                       );
+
+      allow delete: if isSignedIn() &&
+                       isValidId(activityId) &&
+                       existing().userId == request.auth.uid;
+
+      match /comments/{commentId} {
+        allow get: if isSignedIn() && isValidId(activityId) && isValidId(commentId) &&
+                      (existing().activityVisibility == 'PUBLIC' ||
+                       existing().activityOwnerId == request.auth.uid ||
+                       existing().authorId == request.auth.uid);
+
+        allow list: if isSignedIn() &&
+                       (existing().activityVisibility == 'PUBLIC' ||
+                        existing().activityOwnerId == request.auth.uid ||
+                        existing().authorId == request.auth.uid);
+
+        allow create: if isSignedIn() &&
+                         isValidId(activityId) &&
+                         isValidId(commentId) &&
+                         incoming().keys().hasAll([
+                           'activityId', 'activityOwnerId', 'activityVisibility',
+                           'authorId', 'authorName', 'text', 'createdAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'activityId', 'activityOwnerId', 'activityVisibility',
+                           'authorId', 'authorName', 'authorPhotoUrl', 'text', 'createdAt'
+                         ]) &&
+                         isValidComment(incoming(), activityId) &&
+                         exists(/databases/$(database)/documents/activities/$(activityId)) &&
+                         get(/databases/$(database)/documents/activities/$(activityId)).data.userId == incoming().activityOwnerId &&
+                         get(/databases/$(database)/documents/activities/$(activityId)).data.visibility == incoming().activityVisibility &&
+                         (incoming().activityVisibility == 'PUBLIC' || incoming().activityOwnerId == request.auth.uid);
+
+        allow delete: if isSignedIn() &&
+                         isValidId(activityId) &&
+                         isValidId(commentId) &&
+                         (existing().authorId == request.auth.uid ||
+                          existing().activityOwnerId == request.auth.uid);
+      }
+    }
+
+    match /routes/{routeId} {
+      allow get: if isSignedIn() && isValidId(routeId) &&
+                    (existing().userId == request.auth.uid || existing().visibility == 'PUBLIC');
+
+      allow list: if isSignedIn() &&
+                     (existing().userId == request.auth.uid || existing().visibility == 'PUBLIC');
+
+      allow create: if isSignedIn() &&
+                       isValidId(routeId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'userId', 'creatorName', 'name', 'sportType', 'visibility',
+                         'distanceMeters', 'elevationGainMeters', 'waypoints',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'creatorName', 'name', 'sportType', 'visibility',
+                         'distanceMeters', 'elevationGainMeters', 'waypoints',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidSavedRoute(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(routeId) &&
+                       existing().userId == request.auth.uid &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidSavedRoute(incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'name', 'sportType', 'visibility', 'updatedAt'
+                       ]);
+
+      allow delete: if isSignedIn() &&
+                       isValidId(routeId) &&
+                       existing().userId == request.auth.uid;
+    }
+  }
+}

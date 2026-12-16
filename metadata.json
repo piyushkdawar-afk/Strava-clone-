@@ -1,0 +1,6 @@
+{
+  "name": "PaceLine",
+  "description": "GPS activity tracker, live route mapping, workout analytics, and athletic club feed",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

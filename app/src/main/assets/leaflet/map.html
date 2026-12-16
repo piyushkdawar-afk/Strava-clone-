@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <link rel="stylesheet" href="leaflet.css" />
+  <link rel="stylesheet" href="maplibre-gl.css" />
+  <style>
+    html, body, #map {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background-color: #0E1014;
+      overflow: hidden;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    .dark-osm-tiles {
+      filter: brightness(0.68) invert(1) contrast(2.2) hue-rotate(195deg) saturate(0.35);
+    }
+    .leaflet-control-attribution {
+      background: rgba(14, 16, 20, 0.82) !important;
+      color: #CBD5E1 !important;
+      font-size: 10px !important;
+      padding: 2px 6px !important;
+      border-top-left-radius: 6px;
+      backdrop-filter: blur(4px);
+    }
+    .leaflet-control-attribution a {
+      color: #FF6D2D !important;
+      text-decoration: none;
+    }
+    .leaflet-control-zoom a {
+      background-color: rgba(23, 26, 33, 0.92) !important;
+      color: #F4F6F9 !important;
+      border-color: #313744 !important;
+    }
+    .gps-pulse-dot {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #FC4C02;
+      border: 3px solid #FFFFFF;
+      box-shadow: 0 0 12px rgba(252, 76, 2, 0.9);
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <script src="leaflet.js"></script>
+  <script src="maplibre-gl.js"></script>
+  <script src="leaflet-maplibre-gl.js"></script>
+  <script>
+    (function () {
+      let map = null;
+      let routeLayer = null;
+      let exploreLayer = null;
+      let draftLayer = null;
+      let livePolyline = null;
+      let liveMarker = null;
+      let liveAccuracyCircle = null;
+      let liveStartMarker = null;
+      let drawingMode = false;
+      let hasInitialFit = false;
+
+      function hasWebGLSupport() {
+        try {
+          const canvas = document.createElement('canvas');
+          return !!(window.WebGLRenderingContext && (canvas.getContext('webgl2') || canvas.getContext('webgl')));
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function addDarkRasterFallback() {
+        if (!map) return;
+        L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+          className: 'dark-osm-tiles',
+          maxZoom: 19,
+          attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+        }).addTo(map);
+      }
+
+      function initMap(interactive, isDrawing, centerLat, centerLng, zoom) {
+        drawingMode = !!isDrawing;
+        if (map) {
+          return;
+        }
+
+        map = L.map('map', {
+          center: [centerLat || 37.7749, centerLng || -122.4194],
+          zoom: zoom || 14,
+          zoomControl: !!interactive,
+          dragging: !!interactive,
+          touchZoom: !!interactive,
+          doubleClickZoom: !!interactive,
+          scrollWheelZoom: !!interactive,
+          boxZoom: !!interactive,
+          keyboard: !!interactive,
+          attributionControl: true
+        });
+
+        map.attributionControl.setPrefix(false);
+
+        if (hasWebGLSupport() && typeof L.maplibreGL === 'function') {
+          try {
+            const glLayer = L.maplibreGL({
+              style: 'https://tiles.openfreemap.org/styles/dark',
+              interactive: false
+            }).addTo(map);
+            map.attributionControl.addAttribution(
+              '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &middot; OpenFreeMap'
+            );
+            const glMap = glLayer.getMaplibreMap && glLayer.getMaplibreMap();
+            if (glMap && glMap.on) {
+              let switched = false;
+              glMap.on('error', function () {
+                if (!switched) {
+                  switched = true;
+                  try { map.removeLayer(glLayer); } catch (_) {}
+                  addDarkRasterFallback();
+                }
+              });
+            }
+          } catch (e) {
+            addDarkRasterFallback();
+          }
+        } else {
+          addDarkRasterFallback();
+        }
+
+        routeLayer = L.layerGroup().addTo(map);
+        exploreLayer = L.layerGroup().addTo(map);
+        draftLayer = L.layerGroup().addTo(map);
+
+        map.on('click', function (e) {
+          if (drawingMode && window.AndroidBridge && window.AndroidBridge.onMapTapped) {
+            window.AndroidBridge.onMapTapped(e.latlng.lat, e.latlng.lng);
+          }
+        });
+      }
+
+      window.PaceLineMap = {
+        init: function (interactive, isDrawing, centerLat, centerLng, zoom) {
+          initMap(interactive, isDrawing, centerLat, centerLng, zoom);
+        },
+
+        setDrawingMode: function (enabled) {
+          drawingMode = !!enabled;
+        },
+
+        centerOn: function (lat, lng, zoom) {
+          if (!map) return;
+          map.setView([lat, lng], zoom || map.getZoom(), { animate: true });
+        },
+
+        setActivityRoute: function (pointsJson, colorHex, fitBounds) {
+          if (!map || !routeLayer) return;
+          routeLayer.clearLayers();
+          const points = JSON.parse(pointsJson || '[]');
+          if (!points.length) return;
+          const latLngs = points.map(p => [p.lat, p.lng]);
+
+          if (latLngs.length >= 2) {
+            // Subtle glow underline + crisp foreground route
+            L.polyline(latLngs, { color: colorHex || '#FC4C02', weight: 9, opacity: 0.28 }).addTo(routeLayer);
+            const line = L.polyline(latLngs, { color: colorHex || '#FC4C02', weight: 4.5, opacity: 0.96 }).addTo(routeLayer);
+
+            L.circleMarker(latLngs[0], {
+              radius: 7,
+              fillColor: '#00D2A8',
+              color: '#FFFFFF',
+              weight: 2,
+              fillOpacity: 1
+            }).bindTooltip('Start').addTo(routeLayer);
+
+            L.circleMarker(latLngs[latLngs.length - 1], {
+              radius: 7,
+              fillColor: '#FC4C02',
+              color: '#FFFFFF',
+              weight: 2,
+              fillOpacity: 1
+            }).bindTooltip('Finish').addTo(routeLayer);
+
+            if (fitBounds !== false) {
+              map.fitBounds(line.getBounds(), { padding: [28, 28], animate: false });
+            }
+          } else {
+            L.circleMarker(latLngs[0], {
+              radius: 7,
+              fillColor: colorHex || '#FC4C02',
+              color: '#FFFFFF',
+              weight: 2,
+              fillOpacity: 1
+            }).addTo(routeLayer);
+            map.setView(latLngs[0], 15, { animate: false });
+          }
+        },
+
+        updateLiveTrack: function (pointsJson, currentLat, currentLng, accuracyMeters, colorHex, followCamera) {
+          if (!map) return;
+          const points = JSON.parse(pointsJson || '[]');
+          const latLngs = points.map(p => [p.lat, p.lng]);
+
+          if (latLngs.length >= 2) {
+            if (!livePolyline) {
+              livePolyline = L.polyline(latLngs, {
+                color: colorHex || '#FC4C02',
+                weight: 5,
+                opacity: 0.95
+              }).addTo(map);
+            } else {
+              livePolyline.setLatLngs(latLngs);
+              livePolyline.setStyle({ color: colorHex || '#FC4C02' });
+            }
+            if (!liveStartMarker) {
+              liveStartMarker = L.circleMarker(latLngs[0], {
+                radius: 7,
+                fillColor: '#00D2A8',
+                color: '#FFFFFF',
+                weight: 2,
+                fillOpacity: 1
+              }).addTo(map);
+            } else {
+              liveStartMarker.setLatLng(latLngs[0]);
+            }
+          } else {
+            if (livePolyline) { map.removeLayer(livePolyline); livePolyline = null; }
+            if (liveStartMarker) { map.removeLayer(liveStartMarker); liveStartMarker = null; }
+          }
+
+          if (typeof currentLat === 'number' && typeof currentLng === 'number' && !(currentLat === 0 && currentLng === 0)) {
+            const pos = [currentLat, currentLng];
+            const acc = Math.max(5, Math.min(accuracyMeters || 15, 100));
+            if (!liveAccuracyCircle) {
+              liveAccuracyCircle = L.circle(pos, {
+                radius: acc,
+                color: colorHex || '#FC4C02',
+                weight: 1.5,
+                fillColor: colorHex || '#FC4C02',
+                fillOpacity: 0.14
+              }).addTo(map);
+            } else {
+              liveAccuracyCircle.setLatLng(pos);
+              liveAccuracyCircle.setRadius(acc);
+            }
+
+            if (!liveMarker) {
+              const icon = L.divIcon({
+                className: '',
+                html: '<div class="gps-pulse-dot"></div>',
+                iconSize: [16, 16],
+                iconAnchor: [8, 8]
+              });
+              liveMarker = L.marker(pos, { icon: icon }).addTo(map);
+            } else {
+              liveMarker.setLatLng(pos);
+            }
+
+            if (followCamera || !hasInitialFit) {
+              hasInitialFit = true;
+              map.panTo(pos, { animate: true });
+              if (map.getZoom() < 15) {
+                map.setZoom(16);
+              }
+            }
+          }
+        },
+
+        setExploreRoutes: function (routesJson, selectedId, focusLat, focusLng) {
+          if (!map || !exploreLayer) return;
+          exploreLayer.clearLayers();
+          const routes = JSON.parse(routesJson || '[]');
+          routes.forEach(item => {
+            if (!item.points || item.points.length < 2) return;
+            const latLngs = item.points.map(p => [p.lat, p.lng]);
+            const isSelected = item.id === selectedId;
+            const poly = L.polyline(latLngs, {
+              color: isSelected ? '#FC4C02' : '#00D2A8',
+              weight: isSelected ? 6 : 3.5,
+              opacity: isSelected ? 0.98 : 0.72
+            }).addTo(exploreLayer);
+
+            poly.on('click', function () {
+              if (window.AndroidBridge && window.AndroidBridge.onRouteClicked) {
+                window.AndroidBridge.onRouteClicked(item.id);
+              }
+            });
+
+            if (isSelected) {
+              L.circleMarker(latLngs[0], {
+                radius: 7, fillColor: '#00D2A8', color: '#FFFFFF', weight: 2, fillOpacity: 1
+              }).addTo(exploreLayer);
+              L.circleMarker(latLngs[latLngs.length - 1], {
+                radius: 7, fillColor: '#FC4C02', color: '#FFFFFF', weight: 2, fillOpacity: 1
+              }).addTo(exploreLayer);
+            }
+          });
+          if (typeof focusLat === 'number' && typeof focusLng === 'number' && !(focusLat === 0 && focusLng === 0)) {
+            map.setView([focusLat, focusLng], 14, { animate: true });
+          }
+        },
+
+        setDraftWaypoints: function (pointsJson) {
+          if (!map || !draftLayer) return;
+          draftLayer.clearLayers();
+          const points = JSON.parse(pointsJson || '[]');
+          if (!points.length) return;
+          const latLngs = points.map(p => [p.lat, p.lng]);
+          if (latLngs.length >= 2) {
+            L.polyline(latLngs, {
+              color: '#FC4C02',
+              weight: 5,
+              opacity: 0.95
+            }).addTo(draftLayer);
+          }
+          latLngs.forEach((pos, idx) => {
+            L.circleMarker(pos, {
+              radius: idx === 0 ? 7 : 5.5,
+              fillColor: idx === 0 ? '#00D2A8' : '#FC4C02',
+              color: '#FFFFFF',
+              weight: 2,
+              fillOpacity: 1
+            }).addTo(draftLayer);
+          });
+        },
+
+        requestGeolocation: function () {
+          if (!navigator.geolocation) return;
+          navigator.geolocation.getCurrentPosition(
+            function (pos) {
+              if (map) {
+                map.setView([pos.coords.latitude, pos.coords.longitude], 16, { animate: true });
+              }
+              if (window.AndroidBridge && window.AndroidBridge.onGeolocationUpdate) {
+                window.AndroidBridge.onGeolocationUpdate(
+                  pos.coords.latitude,
+                  pos.coords.longitude,
+                  pos.coords.accuracy || 15
+                );
+              }
+            },
+            function () {},
+            { enableHighAccuracy: true, timeout: 8000, maximumAge: 3000 }
+          );
+        }
+      };
+    })();
+  </script>
+</body>
+</html>
