@@ -2,9 +2,11 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,6 +49,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -77,12 +80,27 @@ import com.example.util.formatElevation
 import com.example.util.formatPace
 import com.example.util.formatSpeedKmh
 
+private fun requiredTrackingPermissions(): Array<String> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        arrayOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.POST_NOTIFICATIONS
+        )
+    } else {
+        arrayOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+    }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RecordScreen(
     recordingState: LiveRecordingState,
     onSelectSport: (SportType) -> Unit,
     onFetchInitialLocation: () -> Unit,
+    onSetPreWorkoutWarmup: (Boolean) -> Unit = {},
     onWebGeolocationUpdate: (Double, Double, Float) -> Unit = { _, _, _ -> },
     onStartRecording: () -> Unit,
     onPauseRecording: () -> Unit,
@@ -101,7 +119,7 @@ fun RecordScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var hasLocationPermission by remember {
+    var hasFineLocationPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(
                 context,
@@ -109,21 +127,46 @@ fun RecordScreen(
             ) == PackageManager.PERMISSION_GRANTED
         )
     }
+    var hasCoarseLocationPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val hasLocationPermission = hasFineLocationPermission || hasCoarseLocationPermission
+    val hasApproximateOnly = !hasFineLocationPermission && hasCoarseLocationPermission
+
     var permissionDeniedOnce by remember { mutableStateOf(false) }
+    var startAfterPermissionGrant by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
-        val granted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            result[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        hasLocationPermission = granted
-        if (granted) {
+        val fineGranted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        val coarseGranted = result[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+
+        hasFineLocationPermission = fineGranted
+        hasCoarseLocationPermission = coarseGranted
+        val anyGranted = fineGranted || coarseGranted
+        if (anyGranted) {
             permissionDeniedOnce = false
             onFetchInitialLocation()
-            if (recordingState.status == RecordingStatus.IDLE) {
+            if (startAfterPermissionGrant && recordingState.status == RecordingStatus.IDLE) {
+                startAfterPermissionGrant = false
                 onStartRecording()
             }
         } else {
+            startAfterPermissionGrant = false
             permissionDeniedOnce = true
         }
     }
@@ -131,6 +174,14 @@ fun RecordScreen(
     LaunchedEffect(hasLocationPermission) {
         if (hasLocationPermission) {
             onFetchInitialLocation()
+        }
+    }
+
+    DisposableEffect(hasLocationPermission, recordingState.status) {
+        val shouldWarm = hasLocationPermission && recordingState.status == RecordingStatus.IDLE
+        onSetPreWorkoutWarmup(shouldWarm)
+        onDispose {
+            onSetPreWorkoutWarmup(false)
         }
     }
 
@@ -153,10 +204,24 @@ fun RecordScreen(
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold
                     )
+                    val isStrongGps = hasFineLocationPermission &&
+                        (recordingState.lastAccuracyMeters == null || recordingState.lastAccuracyMeters <= 28f)
+                    val badgeColor = when {
+                        !hasLocationPermission -> MaterialTheme.colorScheme.error
+                        hasApproximateOnly || !isStrongGps -> BlazeOrange
+                        else -> SummitTeal
+                    }
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = if (hasLocationPermission) SummitTeal.copy(alpha = 0.16f)
-                        else MaterialTheme.colorScheme.errorContainer
+                        color = if (!hasLocationPermission) {
+                            MaterialTheme.colorScheme.errorContainer
+                        } else {
+                            badgeColor.copy(alpha = 0.16f)
+                        },
+                        modifier = Modifier.clickable(enabled = !hasFineLocationPermission) {
+                            startAfterPermissionGrant = false
+                            permissionLauncher.launch(requiredTrackingPermissions())
+                        }
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -167,20 +232,20 @@ fun RecordScreen(
                                 imageVector = Icons.Filled.GpsFixed,
                                 contentDescription = null,
                                 modifier = Modifier.size(13.dp),
-                                tint = if (hasLocationPermission) SummitTeal
-                                else MaterialTheme.colorScheme.error
+                                tint = badgeColor
                             )
                             val gpsText = when {
                                 !hasLocationPermission -> "GPS Off"
+                                hasApproximateOnly -> "Precise GPS Off"
                                 recordingState.lastAccuracyMeters != null ->
                                     "GPS ±${recordingState.lastAccuracyMeters.toInt()}m"
+                                recordingState.isWarmingUpGps -> "Locking GPS…"
                                 else -> "GPS Ready"
                             }
                             Text(
                                 text = gpsText,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (hasLocationPermission) SummitTeal
-                                else MaterialTheme.colorScheme.error
+                                color = badgeColor
                             )
                         }
                     }
@@ -222,7 +287,7 @@ fun RecordScreen(
                 modifier = Modifier.fillMaxSize()
             )
 
-            if (permissionDeniedOnce && !hasLocationPermission) {
+            if ((permissionDeniedOnce && !hasLocationPermission) || hasApproximateOnly) {
                 Surface(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -236,22 +301,22 @@ fun RecordScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Location permission is required for GPS tracking.",
+                            text = if (hasApproximateOnly) {
+                                "Precise location is off. Enable Precise GPS for accurate run distance."
+                            } else {
+                                "Location permission is required for GPS tracking."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             modifier = Modifier.weight(1f)
                         )
                         TextButton(
                             onClick = {
-                                permissionLauncher.launch(
-                                    arrayOf(
-                                        Manifest.permission.ACCESS_FINE_LOCATION,
-                                        Manifest.permission.ACCESS_COARSE_LOCATION
-                                    )
-                                )
+                                startAfterPermissionGrant = false
+                                permissionLauncher.launch(requiredTrackingPermissions())
                             }
                         ) {
-                            Text("Enable")
+                            Text(if (hasApproximateOnly) "Precise" else "Enable")
                         }
                     }
                 }
@@ -360,15 +425,11 @@ fun RecordScreen(
                     RecordingStatus.IDLE -> {
                         Button(
                             onClick = {
-                                if (hasLocationPermission) {
+                                if (hasFineLocationPermission) {
                                     onStartRecording()
                                 } else {
-                                    permissionLauncher.launch(
-                                        arrayOf(
-                                            Manifest.permission.ACCESS_FINE_LOCATION,
-                                            Manifest.permission.ACCESS_COARSE_LOCATION
-                                        )
-                                    )
+                                    startAfterPermissionGrant = true
+                                    permissionLauncher.launch(requiredTrackingPermissions())
                                 }
                             },
                             modifier = Modifier

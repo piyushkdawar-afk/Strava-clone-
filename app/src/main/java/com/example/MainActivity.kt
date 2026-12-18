@@ -344,6 +344,7 @@ private fun PaceLineAuthenticatedShell(user: FirebaseUser) {
                             recordingState = recordingState,
                             onSelectSport = viewModel::selectRecordingSport,
                             onFetchInitialLocation = viewModel::fetchInitialLocation,
+                            onSetPreWorkoutWarmup = viewModel::setPreWorkoutGpsWarmup,
                             onWebGeolocationUpdate = viewModel::onWebGeolocationFix,
                             onStartRecording = viewModel::startRecording,
                             onPauseRecording = viewModel::pauseRecording,
