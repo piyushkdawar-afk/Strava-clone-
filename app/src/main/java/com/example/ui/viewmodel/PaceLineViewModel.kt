@@ -16,6 +16,8 @@ import com.example.data.model.UiState
 import com.example.data.model.WorkoutActivity
 import com.example.location.LocationTracker
 import com.example.location.haversineDistanceMeters
+import com.example.util.formatDistanceKm
+import com.example.util.formatDuration
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -53,6 +55,7 @@ data class LiveRecordingState(
     val maxSpeedKmh: Double = 0.0,
     val currentPaceSecPerKm: Double = 0.0,
     val lastAccuracyMeters: Float? = null,
+    val isWarmingUpGps: Boolean = false,
     val filteredFixCount: Int = 0,
     val routePoints: List<RoutePoint> = emptyList(),
     val splits: List<SplitKm> = emptyList(),
@@ -106,15 +109,20 @@ class PaceLineViewModel(
 
     private var timerJob: Job? = null
     private var locationJob: Job? = null
+    private var warmupJob: Job? = null
     private var lastSplitDistanceMeters = 0.0
     private var lastSplitElapsedSec = 0L
     private var lastSplitAltMeters = 0.0
     private var lastAcceptedLocation: Location? = null
+    private var lastMovementElapsedSec = 0L
+    private var smoothedSpeedKmh = 0.0
 
     init {
         viewModelScope.launch {
-            Firebase.auth.currentUser?.let { user ->
-                repository.ensureProfileExists(user)
+            runCatching {
+                Firebase.auth.currentUser?.let { user ->
+                    repository.ensureProfileExists(user)
+                }
             }
         }
     }
@@ -129,16 +137,63 @@ class PaceLineViewModel(
         }
     }
 
+    /**
+     * Quickly seeds the map with any recent cached location, then actively wakes the GNSS radio for
+     * a fresh high-accuracy fix so satellites lock before the user starts jogging.
+     */
     fun fetchInitialLocation() {
         viewModelScope.launch {
-            val loc = locationTracker.getLastKnownLocation()
-            if (loc != null) {
-                _recordingState.update {
-                    it.copy(
-                        currentLatLng = loc.latitude to loc.longitude,
-                        lastAccuracyMeters = if (loc.hasAccuracy()) loc.accuracy else it.lastAccuracyMeters
-                    )
-                }
+            _recordingState.update { it.copy(isWarmingUpGps = true) }
+            val cached = locationTracker.getLastKnownLocation()
+            if (cached != null) {
+                applyPreviewLocation(cached)
+            }
+            val fresh = locationTracker.getFreshLocation()
+            if (fresh != null) {
+                applyPreviewLocation(fresh)
+            }
+            _recordingState.update { it.copy(isWarmingUpGps = false) }
+        }
+    }
+
+    /**
+     * Keeps high-accuracy GNSS warm while the user is on the Record screen in IDLE mode so starting
+     * a run begins with a tight satellite lock instead of a 30-60 second cold start.
+     */
+    fun setPreWorkoutGpsWarmup(active: Boolean) {
+        if (!active || _recordingState.value.status != RecordingStatus.IDLE) {
+            warmupJob?.cancel()
+            warmupJob = null
+            _recordingState.update { it.copy(isWarmingUpGps = false) }
+            return
+        }
+        if (warmupJob?.isActive == true) return
+        warmupJob = viewModelScope.launch {
+            _recordingState.update { it.copy(isWarmingUpGps = true) }
+            locationTracker.locationUpdatesFlow(1500L).collect { location ->
+                if (_recordingState.value.status != RecordingStatus.IDLE) return@collect
+                applyPreviewLocation(location)
+            }
+        }
+    }
+
+    private fun applyPreviewLocation(loc: Location) {
+        if (loc.latitude == 0.0 && loc.longitude == 0.0) return
+        val acc = if (loc.hasAccuracy()) loc.accuracy else null
+        _recordingState.update { state ->
+            val currentAcc = state.lastAccuracyMeters
+            val shouldAccept = state.currentLatLng == null ||
+                acc == null ||
+                currentAcc == null ||
+                acc <= currentAcc + 15f
+            if (shouldAccept) {
+                state.copy(
+                    currentLatLng = loc.latitude to loc.longitude,
+                    lastAccuracyMeters = acc ?: state.lastAccuracyMeters,
+                    isWarmingUpGps = false
+                )
+            } else {
+                state
             }
         }
     }
@@ -160,17 +215,44 @@ class PaceLineViewModel(
 
     fun startRecording() {
         if (_recordingState.value.status == RecordingStatus.RECORDING) return
-        val sport = _recordingState.value.sportType
+        warmupJob?.cancel()
+        warmupJob = null
+
+        val previousState = _recordingState.value
+        val sport = previousState.sportType
         lastSplitDistanceMeters = 0.0
         lastSplitElapsedSec = 0L
         lastSplitAltMeters = 0.0
         lastAcceptedLocation = null
+        lastMovementElapsedSec = 0L
+        smoothedSpeedKmh = 0.0
+
+        val seedPoints = if (
+            previousState.currentLatLng != null &&
+            (previousState.lastAccuracyMeters == null || previousState.lastAccuracyMeters <= INITIAL_ACCEPTED_ACCURACY_METERS)
+        ) {
+            listOf(
+                RoutePoint(
+                    lat = previousState.currentLatLng.first,
+                    lng = previousState.currentLatLng.second,
+                    alt = 0.0,
+                    elapsedSec = 0L
+                )
+            )
+        } else {
+            emptyList()
+        }
 
         _recordingState.value = LiveRecordingState(
             status = RecordingStatus.RECORDING,
             sportType = sport,
-            currentLatLng = _recordingState.value.currentLatLng,
-            lastAccuracyMeters = _recordingState.value.lastAccuracyMeters
+            routePoints = seedPoints,
+            currentLatLng = previousState.currentLatLng,
+            lastAccuracyMeters = previousState.lastAccuracyMeters
+        )
+        locationTracker.startForegroundTracking(
+            sportLabel = sport.label,
+            metricsText = "0.00 km • 00:00"
         )
         launchTimerAndLocation()
     }
@@ -179,6 +261,12 @@ class PaceLineViewModel(
         if (_recordingState.value.status != RecordingStatus.RECORDING) return
         timerJob?.cancel()
         locationJob?.cancel()
+        smoothedSpeedKmh = 0.0
+        val snap = _recordingState.value
+        locationTracker.pauseForegroundTracking(
+            sportLabel = snap.sportType.label,
+            metricsText = "${formatDistanceKm(snap.distanceMeters)} • ${formatDuration(snap.elapsedSeconds)}"
+        )
         _recordingState.update {
             it.copy(
                 status = RecordingStatus.PAUSED,
@@ -190,20 +278,33 @@ class PaceLineViewModel(
 
     fun resumeRecording() {
         if (_recordingState.value.status != RecordingStatus.PAUSED) return
+        // Reset segment baseline after a pause so distance spent walking while paused isn't
+        // rejected as an implausible speed spike or added as a straight-line jump.
+        lastAcceptedLocation = null
+        smoothedSpeedKmh = 0.0
+        val snap = _recordingState.value
         _recordingState.update { it.copy(status = RecordingStatus.RECORDING) }
+        locationTracker.startForegroundTracking(
+            sportLabel = snap.sportType.label,
+            metricsText = "${formatDistanceKm(snap.distanceMeters)} • ${formatDuration(snap.elapsedSeconds)}"
+        )
         launchTimerAndLocation()
     }
 
     fun discardRecording() {
         timerJob?.cancel()
         locationJob?.cancel()
+        locationTracker.stopForegroundTracking()
         lastAcceptedLocation = null
+        smoothedSpeedKmh = 0.0
         val sport = _recordingState.value.sportType
         val lastPos = _recordingState.value.currentLatLng
+        val lastAcc = _recordingState.value.lastAccuracyMeters
         _recordingState.value = LiveRecordingState(
             status = RecordingStatus.IDLE,
             sportType = sport,
-            currentLatLng = lastPos
+            currentLatLng = lastPos,
+            lastAccuracyMeters = lastAcc
         )
     }
 
@@ -214,29 +315,114 @@ class PaceLineViewModel(
         timerJob = viewModelScope.launch {
             while (isActive) {
                 delay(1000L)
+                var notifySport: String? = null
+                var notifyMetrics: String? = null
                 _recordingState.update { state ->
                     if (state.status == RecordingStatus.RECORDING) {
                         val newElapsed = state.elapsedSeconds + 1L
-                        val isMoving = state.currentSpeedKmh > 0.8
+                        val idleSinceMove = newElapsed - lastMovementElapsedSec
+                        val decayedSpeed = if (idleSinceMove >= STALE_SPEED_DECAY_SECONDS) {
+                            smoothedSpeedKmh *= 0.55
+                            if (smoothedSpeedKmh < 0.4) 0.0 else smoothedSpeedKmh
+                        } else {
+                            state.currentSpeedKmh
+                        }
+                        val decayedPace = if (decayedSpeed > 0.6) 3600.0 / decayedSpeed else 0.0
+                        val isMoving = decayedSpeed > 0.8
                         val avgSpeed = if (newElapsed > 0L) {
                             (state.distanceMeters / 1000.0) / (newElapsed / 3600.0)
                         } else 0.0
+
+                        if (newElapsed % NOTIFICATION_UPDATE_INTERVAL_SEC == 0L) {
+                            notifySport = state.sportType.label
+                            notifyMetrics = "${formatDistanceKm(state.distanceMeters)} • ${formatDuration(newElapsed)}"
+                        }
+
                         state.copy(
                             elapsedSeconds = newElapsed,
                             movingSeconds = state.movingSeconds + if (isMoving) 1L else 0L,
+                            currentSpeedKmh = decayedSpeed,
+                            currentPaceSecPerKm = decayedPace,
                             avgSpeedKmh = avgSpeed
                         )
                     } else state
+                }
+                if (notifySport != null && notifyMetrics != null) {
+                    locationTracker.updateForegroundNotification(notifySport!!, notifyMetrics!!)
                 }
             }
         }
 
         locationJob = viewModelScope.launch {
-            locationTracker.locationUpdatesFlow(2000L).collect { location ->
+            locationTracker.locationUpdatesFlow(1000L).collect { location ->
                 if (_recordingState.value.status != RecordingStatus.RECORDING) return@collect
+                if (location.latitude == 0.0 && location.longitude == 0.0) return@collect
 
-                val accuracy = if (location.hasAccuracy()) location.accuracy else 15f
-                if (location.hasAccuracy() && accuracy > MAX_ACCEPTED_ACCURACY_METERS) {
+                val hasAcc = location.hasAccuracy()
+                val accuracy = if (hasAcc) location.accuracy else 15f
+                val prev = lastAcceptedLocation
+                val maxAllowedAccuracy = if (prev == null) {
+                    INITIAL_ACCEPTED_ACCURACY_METERS
+                } else {
+                    MAX_ACCEPTED_ACCURACY_METERS
+                }
+
+                if (hasAcc && accuracy > maxAllowedAccuracy) {
+                    _recordingState.update {
+                        it.copy(
+                            currentLatLng = it.currentLatLng ?: (location.latitude to location.longitude),
+                            lastAccuracyMeters = accuracy,
+                            filteredFixCount = it.filteredFixCount + 1
+                        )
+                    }
+                    return@collect
+                }
+
+                if (prev == null) {
+                    lastAcceptedLocation = location
+                    lastMovementElapsedSec = _recordingState.value.elapsedSeconds
+                    if (location.hasAltitude()) {
+                        lastSplitAltMeters = location.altitude
+                    }
+                    val initialSpeedKmh = if (location.hasSpeed() && location.speed > 0.3f) {
+                        (location.speed * 3.6).coerceIn(0.0, 120.0)
+                    } else 0.0
+                    smoothedSpeedKmh = initialSpeedKmh
+                    val initialPace = if (initialSpeedKmh > 0.6) 3600.0 / initialSpeedKmh else 0.0
+
+                    _recordingState.update { state ->
+                        val anchorPoint = RoutePoint(
+                            lat = location.latitude,
+                            lng = location.longitude,
+                            alt = if (location.hasAltitude()) location.altitude else 0.0,
+                            elapsedSec = state.elapsedSeconds
+                        )
+                        val updatedRoute = if (state.routePoints.size <= 1 && state.distanceMeters == 0.0) {
+                            listOf(anchorPoint)
+                        } else {
+                            state.routePoints + anchorPoint
+                        }
+                        state.copy(
+                            currentSpeedKmh = initialSpeedKmh,
+                            currentPaceSecPerKm = initialPace,
+                            lastAccuracyMeters = accuracy,
+                            routePoints = updatedRoute,
+                            currentLatLng = location.latitude to location.longitude
+                        )
+                    }
+                    return@collect
+                }
+
+                val dist = haversineDistanceMeters(
+                    prev.latitude,
+                    prev.longitude,
+                    location.latitude,
+                    location.longitude
+                )
+                val dtSec = computeDeltaSeconds(prev, location)
+                val impliedSpeedMs = dist / dtSec
+
+                if (impliedSpeedMs > MAX_PLAUSIBLE_SPEED_MS) {
                     _recordingState.update {
                         it.copy(
                             lastAccuracyMeters = accuracy,
@@ -246,61 +432,82 @@ class PaceLineViewModel(
                     return@collect
                 }
 
-                val prev = lastAcceptedLocation
-                var deltaMeters = 0.0
-                var elevDelta = 0.0
-                var dtSec = 2.0
-
-                if (prev != null) {
-                    val dist = haversineDistanceMeters(
-                        prev.latitude,
-                        prev.longitude,
-                        location.latitude,
-                        location.longitude
-                    )
-                    dtSec = ((location.time - prev.time) / 1000.0).coerceAtLeast(1.0)
-                    val impliedSpeedMs = dist / dtSec
-                    if (impliedSpeedMs > MAX_PLAUSIBLE_SPEED_MS) {
-                        _recordingState.update {
-                            it.copy(
-                                lastAccuracyMeters = accuracy,
-                                filteredFixCount = it.filteredFixCount + 1
-                            )
-                        }
-                        return@collect
-                    }
-
-                    val minMoveThreshold = maxOf(2.5, (accuracy * 0.35).toDouble().coerceAtMost(8.0))
-                    if (dist < minMoveThreshold && _recordingState.value.routePoints.isNotEmpty()) {
-                        _recordingState.update {
-                            it.copy(
-                                currentLatLng = location.latitude to location.longitude,
-                                lastAccuracyMeters = accuracy
-                            )
-                        }
-                        return@collect
-                    }
-                    deltaMeters = dist
-                    if (location.hasAltitude() && prev.hasAltitude()) {
-                        val rawAltDiff = location.altitude - prev.altitude
-                        if (rawAltDiff in 0.5..40.0) {
-                            elevDelta = rawAltDiff
-                        }
-                    }
-                } else {
+                // If our initial anchor had loose cold-start accuracy and a much tighter fix
+                // arrives before we've actually recorded movement, snap the anchor cleanly.
+                val prevAcc = if (prev.hasAccuracy()) prev.accuracy else 20f
+                if (_recordingState.value.distanceMeters == 0.0 &&
+                    prevAcc > 20f &&
+                    accuracy + 10f < prevAcc &&
+                    dist < prevAcc
+                ) {
+                    lastAcceptedLocation = location
                     if (location.hasAltitude()) {
                         lastSplitAltMeters = location.altitude
+                    }
+                    _recordingState.update { state ->
+                        val refinedAnchor = RoutePoint(
+                            lat = location.latitude,
+                            lng = location.longitude,
+                            alt = if (location.hasAltitude()) location.altitude else 0.0,
+                            elapsedSec = state.elapsedSeconds
+                        )
+                        state.copy(
+                            lastAccuracyMeters = accuracy,
+                            routePoints = listOf(refinedAnchor),
+                            currentLatLng = location.latitude to location.longitude
+                        )
+                    }
+                    return@collect
+                }
+
+                val dopplerSpeedKmh = if (location.hasSpeed() && location.speed >= 0f) {
+                    (location.speed * 3.6).coerceIn(0.0, 120.0)
+                } else null
+
+                val minMoveThreshold = maxOf(1.5, (accuracy * 0.22).toDouble().coerceAtMost(5.0))
+                if (dist < minMoveThreshold && _recordingState.value.routePoints.isNotEmpty()) {
+                    // Still refresh live speed/pace using GNSS Doppler velocity so pace responds
+                    // smoothly instead of freezing during micro-steps or stopping.
+                    val subThresholdSpeed = when {
+                        dopplerSpeedKmh != null && dopplerSpeedKmh >= 1.2 ->
+                            blendSpeed(smoothedSpeedKmh, dopplerSpeedKmh)
+                        dopplerSpeedKmh != null && dopplerSpeedKmh < 0.5 ->
+                            (smoothedSpeedKmh * 0.5).let { if (it < 0.4) 0.0 else it }
+                        else -> smoothedSpeedKmh
+                    }
+                    smoothedSpeedKmh = subThresholdSpeed
+                    val subPace = if (subThresholdSpeed > 0.6) 3600.0 / subThresholdSpeed else 0.0
+                    _recordingState.update {
+                        it.copy(
+                            currentLatLng = location.latitude to location.longitude,
+                            lastAccuracyMeters = accuracy,
+                            currentSpeedKmh = subThresholdSpeed,
+                            currentPaceSecPerKm = subPace
+                        )
+                    }
+                    return@collect
+                }
+
+                val deltaMeters = dist
+                var elevDelta = 0.0
+                if (location.hasAltitude() && prev.hasAltitude()) {
+                    val rawAltDiff = location.altitude - prev.altitude
+                    if (rawAltDiff in 0.5..40.0) {
+                        elevDelta = rawAltDiff
                     }
                 }
 
                 lastAcceptedLocation = location
-                val speedKmh = if (location.hasSpeed() && location.speed > 0.2f) {
-                    (location.speed * 3.6).coerceIn(0.0, 120.0)
-                } else if (prev != null) {
-                    ((deltaMeters / dtSec) * 3.6).coerceIn(0.0, 120.0)
+                lastMovementElapsedSec = _recordingState.value.elapsedSeconds
+
+                val segmentSpeedKmh = ((deltaMeters / dtSec) * 3.6).coerceIn(0.0, 120.0)
+                val rawInstantSpeedKmh = if (dopplerSpeedKmh != null && dopplerSpeedKmh > 0.4) {
+                    dopplerSpeedKmh * 0.65 + segmentSpeedKmh * 0.35
                 } else {
-                    0.0
+                    segmentSpeedKmh
                 }
+                val speedKmh = blendSpeed(smoothedSpeedKmh, rawInstantSpeedKmh)
+                smoothedSpeedKmh = speedKmh
 
                 _recordingState.update { state ->
                     val newDistance = state.distanceMeters + deltaMeters
@@ -329,7 +536,7 @@ class PaceLineViewModel(
                         lastSplitAltMeters = currentAlt
                     }
 
-                    val pace = if (speedKmh > 0.5) 3600.0 / speedKmh else 0.0
+                    val pace = if (speedKmh > 0.6) 3600.0 / speedKmh else 0.0
                     val avgSpeed = if (state.elapsedSeconds > 0L) {
                         (newDistance / 1000.0) / (state.elapsedSeconds / 3600.0)
                     } else speedKmh
@@ -350,6 +557,19 @@ class PaceLineViewModel(
         }
     }
 
+    private fun computeDeltaSeconds(prev: Location, curr: Location): Double {
+        val prevNanos = prev.elapsedRealtimeNanos
+        val currNanos = curr.elapsedRealtimeNanos
+        if (prevNanos > 0L && currNanos > prevNanos) {
+            return ((currNanos - prevNanos) / 1_000_000_000.0).coerceAtLeast(0.5)
+        }
+        return ((curr.time - prev.time) / 1000.0).coerceAtLeast(0.5)
+    }
+
+    private fun blendSpeed(previousKmh: Double, sampleKmh: Double): Double =
+        if (previousKmh <= 0.3) sampleKmh
+        else previousKmh * 0.4 + sampleKmh * 0.6
+
     fun finishAndSaveRecording(
         title: String,
         notes: String,
@@ -359,6 +579,7 @@ class PaceLineViewModel(
         val snapshot = _recordingState.value
         timerJob?.cancel()
         locationJob?.cancel()
+        locationTracker.stopForegroundTracking()
 
         viewModelScope.launch {
             _recordingState.update { it.copy(isSaving = true) }
@@ -403,10 +624,12 @@ class PaceLineViewModel(
             repository.createActivity(activity)
                 .onSuccess { newId ->
                     lastAcceptedLocation = null
+                    smoothedSpeedKmh = 0.0
                     _recordingState.value = LiveRecordingState(
                         status = RecordingStatus.IDLE,
                         sportType = snapshot.sportType,
-                        currentLatLng = snapshot.currentLatLng
+                        currentLatLng = snapshot.currentLatLng,
+                        lastAccuracyMeters = snapshot.lastAccuracyMeters
                     )
                     _statusMessage.value = "Activity saved to your log"
                     onSaved(newId)
@@ -625,6 +848,14 @@ class PaceLineViewModel(
         }
     }
 
+    override fun onCleared() {
+        warmupJob?.cancel()
+        timerJob?.cancel()
+        locationJob?.cancel()
+        locationTracker.stopForegroundTracking()
+        super.onCleared()
+    }
+
     private fun <T> Flow<T>.toUiStateFlow(fallbackMessage: String): Flow<UiState<T>> =
         this.map<T, UiState<T>> { UiState.Success(it) }
             .catch { error ->
@@ -651,7 +882,10 @@ class PaceLineViewModel(
     private companion object {
         const val TAG = "PaceLineVM"
         const val STOP_TIMEOUT_MILLIS = 5000L
-        const val MAX_ACCEPTED_ACCURACY_METERS = 30f
+        const val INITIAL_ACCEPTED_ACCURACY_METERS = 65f
+        const val MAX_ACCEPTED_ACCURACY_METERS = 50f
         const val MAX_PLAUSIBLE_SPEED_MS = 45.0
+        const val STALE_SPEED_DECAY_SECONDS = 4L
+        const val NOTIFICATION_UPDATE_INTERVAL_SEC = 5L
     }
 }
